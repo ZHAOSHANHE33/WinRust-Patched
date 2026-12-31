@@ -1,0 +1,120 @@
+#![windows_subsystem = "windows"]
+// wintools <notepad|calc|regedit|events|devices|disks|player|notify> [args]
+// Small replacements of the Windows accessories, one exe. Nothing of Windows is replaced or hooked.
+mod anim;
+mod calc;
+mod devices;
+mod draw;
+mod elevate;
+mod disks;
+mod events;
+mod gui;
+mod look_order;
+mod notepad;
+mod notify;
+mod player;
+mod redirect;
+mod regedit;
+mod regperm;
+mod regsearch;
+mod richedit;
+mod theme;
+
+/// Runs the test `name` once more in a process of its own, for what tests on other threads would disturb: true in that process.
+#[cfg(test)]
+fn alone(name: &str, env: &[(&str, &str)]) -> bool {
+    const MARK: &str = "WINTOOLS_TEST_ALONE";
+    if std::env::var_os(MARK).is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(MARK, "1")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains(" 1 passed;"), "{:?}\n{text}{}", out.status, String::from_utf8_lossy(&out.stderr));
+    false
+}
+
+/// Order = icon resource ids 1.. in app.rc.
+const TOOLS: [&str; 8] = ["notepad", "calc", "regedit", "events", "devices", "disks", "player", "notify"];
+
+/// The app chooser keeps only a shortcut's target and drops its arguments, so picking
+/// WinRust Notepad there runs `wintools.exe "<file>"` with no tool name. A first
+/// argument that is an existing file opens in Notepad instead of showing the usage box.
+fn bare_file(tool: &str, is_file: bool) -> Option<std::path::PathBuf> {
+    if is_file && !TOOLS.contains(&tool) {
+        Some(std::path::PathBuf::from(tool))
+    } else {
+        None
+    }
+}
+
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let tool = args.next().and_then(|a| a.into_string().ok()).unwrap_or_default();
+    let rest: Vec<std::ffi::OsString> = args.collect();
+    let mut rest_strings: Vec<String> = rest.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let mut file = rest.first().map(std::path::PathBuf::from);
+    // started by Windows in place of one of its own programs (IFEO): the first argument is that program
+    let tool = if let Some(program) = redirect::program(&tool) {
+        let enabled = winrust_common::wintools::load_beside_exe();
+        match redirect::route_with(&program, &rest_strings, enabled) {
+            redirect::To::Tool(t, f) => {
+                file = f.map(Into::into);
+                t.to_string()
+            }
+            redirect::To::Windows => return redirect::pass_through(&tool),
+            redirect::To::Exit => return,
+        }
+    } else if redirect::is_reg_invocation(&tool, &rest_strings) {
+        return redirect::pass_through_reg();
+    } else if let Some(path) = bare_file(&tool, std::path::Path::new(&tool).is_file()) {
+        file = Some(path);
+        "notepad".to_string()
+    } else {
+        tool
+    };
+    if elevate::maybe_elevate(&tool, &rest_strings) {
+        return;
+    }
+    elevate::strip_sentinel(&tool, &mut rest_strings);
+    if let Some(i) = TOOLS.iter().position(|&t| t == tool) {
+        gui::ICON.store(i + 1, std::sync::atomic::Ordering::Relaxed);
+        // separate taskbar buttons, each with its own icon
+        unsafe { windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(gui::w(&format!("WinRust.{tool}")).as_ptr()) };
+    }
+    theme::load();
+    match tool.as_str() {
+        "notepad" => notepad::run(file),
+        "calc" => calc::run(),
+        "regedit" => regedit::run(),
+        "events" => events::run(file),
+        "devices" => devices::run(),
+        "disks" => disks::run(),
+        "player" => player::run(file),
+        "notify" => notify::run(&rest_strings),
+        _ => gui::info(std::ptr::null_mut(), winrust_common::tr!("wintools.wintools_notepad_calc_regedit_events_dev")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bare_file;
+
+    #[test]
+    fn bare_existing_file_opens_in_notepad() {
+        assert_eq!(bare_file("Dockerfile", true), Some(std::path::PathBuf::from("Dockerfile")));
+        assert_eq!(bare_file(r"C:\notes\todo.txt", true), Some(std::path::PathBuf::from(r"C:\notes\todo.txt")));
+    }
+
+    #[test]
+    fn tool_names_and_missing_files_stay_usage() {
+        assert_eq!(bare_file("notepad", true), None);
+        assert_eq!(bare_file("calc", true), None);
+        assert_eq!(bare_file("no-such-file", false), None);
+        assert_eq!(bare_file("", false), None);
+    }
+}
